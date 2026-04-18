@@ -64,6 +64,9 @@ public class SteamVRDriver : InputDriver, IDriverHeadDevice, IOutputDriver
 {
     public HeadOutputDevice Device { get; private set; }
 
+    // true when OpenVR is fully shut down - all OpenVR API calls must be skipped until ResumeSession()
+    public bool IsSessionSuspended { get; private set; }
+
     bool DisableSkeletalModel;
 
     InputManager inputManager;
@@ -1010,15 +1013,84 @@ public class SteamVRDriver : InputDriver, IDriverHeadDevice, IOutputDriver
 
         SteamVR_Events.System(EVREventType.VREvent_DashboardActivated).Listen(OnDashboardActivated);
         SteamVR_Events.System(EVREventType.VREvent_DashboardDeactivated).Listen(OnDashboardDeactivated);
+
+        // ensure VRSessionManager is present and mark as connected since were booting VR
+        var sessionManager = GetComponent<VRSessionManager>();
+        if (sessionManager == null)
+            sessionManager = gameObject.AddComponent<VRSessionManager>();
+        sessionManager.SetInitialStateConnected();
     }
 
     private void Manager_OnVR_ActiveChanged(bool vrActive)
     {
-        SteamVR.instance?.compositor.SuspendRendering(!vrActive);
+        // delegate to VRSessionManager for the full lifecycle (fade, unload, shutdown, etc.)
+        var sessionManager = VRSessionManager.Instance;
+        if (sessionManager != null)
+        {
+            sessionManager.OnVRActiveChanged(vrActive);
+        }
+        else
+        {
+            // no VRSessionManager somehow - old behavior as fallback
+            Debug.LogWarning("VRSessionManager not found, falling back to SuspendRendering");
+            SteamVR.instance?.compositor.SuspendRendering(!vrActive);
+        }
+    }
+
+    // called by VRSessionManager before OpenVR.Shutdown() - clears device state and blocks further API calls
+    public void SuspendSession()
+    {
+        Debug.Log("[SteamVRDriver] Suspending VR session - clearing tracked device state");
+        IsSessionSuspended = true;
+
+        if (head != null)
+            head.isTracking = false;
+
+        LeftData?.ClearActiveStatus();
+        RightData?.ClearActiveStatus();
+
+        foreach (var tracker in trackers)
+            tracker.Value.tracker.isTracking = false;
+
+        foreach (var reference in trackingReferences)
+            reference.Value.State.isTracking = false;
+
+        if (inputManager != null)
+            inputManager.State.vr.userPresentInHeadset = false;
+    }
+
+    // called by VRSessionManager when reconnecting - clears the suspend flag, re-inits SteamVR and re-discovers HMD
+    public void ResumeSession()
+    {
+        Debug.Log("[SteamVRDriver] Resuming VR session");
+        IsSessionSuspended = false;
+
+        SteamVR.Initialize(true);
+
+        if (OpenVR.System != null)
+        {
+            for (uint i = 0; i < OpenVR.k_unMaxTrackedDeviceCount; i++)
+            {
+                if (OpenVR.System.GetTrackedDeviceClass(i) == ETrackedDeviceClass.HMD)
+                {
+                    headIndex = (int)i;
+                    break;
+                }
+            }
+        }
     }
 
     public override void UpdateState(InputState state)
     {
+        // session suspended (OpenVR shut down) - drain queued actions but skip all VR reads
+        if (IsSessionSuspended)
+        {
+            lock (actionQueue)
+                while (actionQueue.Count > 0)
+                    actionQueue.Dequeue()();
+            return;
+        }
+
         var vr = state.vr;
 
         lock (actionQueue)
@@ -1059,6 +1131,10 @@ public class SteamVRDriver : InputDriver, IDriverHeadDevice, IOutputDriver
 
     public void HandleOutputState(OutputState state)
     {
+        // no VR session, skip haptics
+        if (IsSessionSuspended)
+            return;
+
         var leftData = state.vr?.leftController?.hapticState ?? default;
         var rightData = state.vr?.rightController?.hapticState ?? default;
 
