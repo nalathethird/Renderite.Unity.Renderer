@@ -64,7 +64,7 @@ public class SteamVRDriver : InputDriver, IDriverHeadDevice, IOutputDriver
 {
     public HeadOutputDevice Device { get; private set; }
 
-    // true when OpenVR is fully shut down - all OpenVR API calls must be skipped until ResumeSession()
+    // true when OpenVR is fully shut down
     public bool IsSessionSuspended { get; private set; }
 
     bool DisableSkeletalModel;
@@ -922,9 +922,6 @@ public class SteamVRDriver : InputDriver, IDriverHeadDevice, IOutputDriver
         base.Initialize(manager);
 
         this.inputManager = manager;
-
-        manager.OnVR_ActiveChanged += Manager_OnVR_ActiveChanged;
-
         Debug.Log("SteamVR Driver: Registering Events");
 
         var connectedAction = SteamVR_Events.DeviceConnectedAction(OnDeviceConnected);
@@ -1014,26 +1011,17 @@ public class SteamVRDriver : InputDriver, IDriverHeadDevice, IOutputDriver
         SteamVR_Events.System(EVREventType.VREvent_DashboardActivated).Listen(OnDashboardActivated);
         SteamVR_Events.System(EVREventType.VREvent_DashboardDeactivated).Listen(OnDashboardDeactivated);
 
-        // ensure VRSessionManager is present and mark as connected since were booting VR
-        var sessionManager = GetComponent<VRSessionManager>();
-        if (sessionManager == null)
-            sessionManager = gameObject.AddComponent<VRSessionManager>();
-        sessionManager.SetInitialStateConnected();
-    }
-
-    private void Manager_OnVR_ActiveChanged(bool vrActive)
-    {
-        // delegate to VRSessionManager for the full lifecycle (fade, unload, shutdown, etc.)
         var sessionManager = VRSessionManager.Instance;
         if (sessionManager != null)
         {
-            sessionManager.OnVRActiveChanged(vrActive);
+            if (sessionManager.State == VRSessionManager.VRSessionState.Disconnected)
+            {
+                sessionManager.SetInitialStateConnected();
+            }
         }
         else
         {
-            // no VRSessionManager somehow - old behavior as fallback
-            Debug.LogWarning("VRSessionManager not found, falling back to SuspendRendering");
-            SteamVR.instance?.compositor.SuspendRendering(!vrActive);
+            Debug.LogWarning("VRSessionManager instance not found after init.");
         }
     }
 

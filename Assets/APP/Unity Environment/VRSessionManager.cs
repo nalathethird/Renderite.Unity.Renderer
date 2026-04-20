@@ -26,6 +26,19 @@ public class VRSessionManager : MonoBehaviour
     private static VRSessionManager _instance;
     public static VRSessionManager Instance => _instance;
 
+    // VRSessionManager should always exist regardless of start mode.
+    // SteamVRDriver only runs Initialize when a VR HeadOutput is instantiated - we handle this internally as a Desktop and VR start.
+    [UnityEngine.RuntimeInitializeOnLoadMethod(UnityEngine.RuntimeInitializeLoadType.AfterSceneLoad)]
+    static void EnsurePersistentInstance()
+    {
+        if (_instance != null) return;
+        var go = new UnityEngine.GameObject("[VRSessionManager]");
+        DontDestroyOnLoad(go);
+        var mgr = go.AddComponent<VRSessionManager>();
+        // mark as desktop-start until SteamVRDriver tells us otherwise
+        mgr.SetInitialStateDisconnected();
+    }
+
     public VRSessionState State { get; private set; } = VRSessionState.Disconnected;
     public bool IsVRConnected => State == VRSessionState.Connected;
     public bool IsTransitioning => State == VRSessionState.Connecting || State == VRSessionState.Disconnecting;
@@ -52,6 +65,7 @@ public class VRSessionManager : MonoBehaviour
 
     private Coroutine _activeTransition;
     private SteamVRDriver _cachedDriver;
+    private bool _lastF8 = false;
 
     private void Awake()
     {
@@ -62,6 +76,28 @@ public class VRSessionManager : MonoBehaviour
             return;
         }
         _instance = this;
+        DontDestroyOnLoad(gameObject);
+    }
+
+    private void OnEnable()
+    {
+        SteamVR_Events.System(EVREventType.VREvent_Quit).Listen(OnSteamVRQuit);
+        SteamVR_Events.System(EVREventType.VREvent_ProcessQuit).Listen(OnSteamVRQuit);
+    }
+
+    private void OnDisable()
+    {
+        SteamVR_Events.System(EVREventType.VREvent_Quit).Remove(OnSteamVRQuit);
+        SteamVR_Events.System(EVREventType.VREvent_ProcessQuit).Remove(OnSteamVRQuit);
+    }
+
+    private void OnSteamVRQuit(VREvent_t vrEvent)
+    {
+        if (State == VRSessionState.Connected || State == VRSessionState.Suspended)
+        {
+            Debug.Log("SteamVR quit detected - switching back to desktop.");
+            RequestVRDisconnect();
+        }
     }
 
     private void OnDestroy()
@@ -70,26 +106,29 @@ public class VRSessionManager : MonoBehaviour
             _instance = null;
     }
 
-    public void OnVRActiveChanged(bool vrActive)
+    private void Update()
     {
-        if (vrActive)
+        // Read F8 from the Renderite/FrooxEngine input pipeline (KeyboardState populated by KeyboardDriver).
+        // We CANNOT rely on OnVR_ActiveChanged(true) for Screen-device starts because
+        // InputInterface.Update() resets _nextVRactive=false every tick when !IsVRViewSupported().
+        // So we drive the VR connect/disconnect directly from the renderer side.
+        var inputState = RenderingManager.Instance?.Input?.State;
+        bool f8Now = inputState?.keyboard?.heldKeys?.Contains(Renderite.Shared.Key.F8) == true;
+        bool f8Pressed = f8Now && !_lastF8;
+        _lastF8 = f8Now;
+
+        if (f8Pressed)
         {
-            // putting headset back on after removal - skip full XR reload, just unsuspend
-            if (State == VRSessionState.Suspended)
-                RequestVRResume();
-            else
-                RequestVRConnect();
-        }
-        else
-        {
-            // FE fires this event both for headset removal (proximity sensor) and explicit mode
-            // this is our switch state (keybind/menu swap)
-            // if IsTrackedDeviceConnected(HMD index) is true, headset is still plugged in,
-            // if the user just took it off, we keep OpenVR alive and only suspend the compositor - like normal.
-            if (IsHMDStillConnected())
-                RequestVRSuspend();
-            else
+            if (State == VRSessionState.Connected || State == VRSessionState.Suspended)
+            {
+                Debug.Log("F8: Requesting VR Disconnect");
                 RequestVRDisconnect();
+            }
+            else if (State == VRSessionState.Disconnected)
+            {
+                Debug.Log("F8: Requesting VR Connect");
+                RequestVRConnect();
+            }
         }
     }
 
@@ -217,11 +256,7 @@ public class VRSessionManager : MonoBehaviour
             yield return new WaitForSeconds(fadeOutDuration + 0.1f); // small extra buffer so fade completes
         }
 
-        if (compositor != null)
-        {
-            // stop submitting frames - HMD drops back to SteamVR Home or Steam Void 🌌
-            compositor.SuspendRendering(true);
-        }
+        compositor?.SuspendRendering(true);
 
         var driver = FindSteamVRDriver();
         if (driver != null)
@@ -235,7 +270,7 @@ public class VRSessionManager : MonoBehaviour
         XRSettings.LoadDeviceByName("none");
         yield return null;
 
-        // full shutdown of VR pipe, not just SuspendRendering (bad froox!) - make Desktop GENUENLY desktop again here
+        // full shutdown of VR pipe, not just SuspendRendering (bad froox!) - make Desktop GENUINELY desktop again here
         // the reason behind this, is a genuine 
         SteamVR.SafeDispose();
         OpenVR.Shutdown();
@@ -294,14 +329,16 @@ public class VRSessionManager : MonoBehaviour
         {
             driver.ResumeSession();
         }
-        else if (driver == null)
-        {
-            // first-time VR connect from desktop start - driver self-inits on the prefab we just created
-            Debug.Log("SteamVRDriver will self-initialize on the VR HeadOutput.");
-        }
         else
         {
-            SteamVR.Initialize(true);
+            // Covers: first-time desktop-start (driver just created by EnsureVRHeadOutput)
+            // and already-active driver that needs a fresh init after a disconnect cycle.
+            // ResumeSession also calls SteamVR.Initialize(true) internally.
+            driver = FindSteamVRDriver(); // re-find: EnsureVRHeadOutput may have just created it
+            if (driver != null)
+                driver.ResumeSession();
+            else
+                SteamVR.Initialize(true); // no driver component at all, init directly
         }
 
         // wait for SteamVR to finish init
@@ -418,6 +455,25 @@ public class VRSessionManager : MonoBehaviour
             return;
 
         State = newState;
+
+        // Push renderer VR output intent. Only settled states write the override;
+        // Connecting/Disconnecting leave the current value so the output doesn't flicker mid-transition.
+        var rm = RenderingManager.Instance;
+        if (rm != null)
+        {
+            switch (newState)
+            {
+                case VRSessionState.Connected:
+                    rm.VRRenderingActive = true;
+                    break;
+                case VRSessionState.Disconnected:
+                case VRSessionState.Suspended:
+                    rm.VRRenderingActive = false;
+                    break;
+                // Connecting / Disconnecting: intentionally no change
+            }
+        }
+
         Debug.Log($"VRSessionManager state: {oldState} -> {newState}");
 
         try
